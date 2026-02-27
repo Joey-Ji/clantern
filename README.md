@@ -102,7 +102,7 @@ Removes hooks, the package, and `~/.claude/clantern/`. Your other hooks are pres
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.9+
 - macOS or Linux (notifications and terminal switching use macOS APIs where available)
 - Claude Code with hooks support
 

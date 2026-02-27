@@ -6,23 +6,24 @@ UserPromptSubmit, and SessionEnd events. Reads JSON from stdin,
 updates ~/.claude/clantern/sessions.json.
 """
 
-import fcntl
 import json
 import os
 import platform
 import subprocess
 import sys
-import tempfile
-import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
-MONITOR_DIR = Path.home() / ".claude" / "clantern"
-SESSIONS_FILE = MONITOR_DIR / "sessions.json"
+from clantern.sessions import (
+    MONITOR_DIR,
+    SESSIONS_FILE,
+    load_sessions,
+    save_sessions,
+    with_lock,
+)
+
 ERROR_LOG = MONITOR_DIR / "hook-errors.log"
-LOCK_FILE = MONITOR_DIR / ".sessions.lock"
-LOCK_TIMEOUT = 5  # seconds
 
 TERMINAL_ENV_ORDER = [
     ("ITERM_SESSION_ID", "iterm2"),
@@ -147,53 +148,6 @@ def _parse_transcript(path: Path) -> str:
     return ""
 
 
-def load_sessions() -> dict:
-    """Load sessions registry from disk."""
-    if SESSIONS_FILE.exists():
-        try:
-            return json.loads(SESSIONS_FILE.read_text())
-        except (json.JSONDecodeError, OSError):
-            return {}
-    return {}
-
-
-def save_sessions(sessions: dict) -> None:
-    """Atomically write sessions registry."""
-    MONITOR_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=MONITOR_DIR, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(sessions, f, indent=2)
-        os.replace(tmp_path, SESSIONS_FILE)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-
-
-def with_lock(func):
-    """Execute func while holding an exclusive file lock."""
-    MONITOR_DIR.mkdir(parents=True, exist_ok=True)
-    lock_fd = open(LOCK_FILE, "w")
-    deadline = time.monotonic() + LOCK_TIMEOUT
-    while True:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except (IOError, OSError):
-            if time.monotonic() >= deadline:
-                lock_fd.close()
-                raise TimeoutError("Could not acquire session lock")
-            time.sleep(0.05)
-    try:
-        return func()
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        lock_fd.close()
-
-
 def get_project_name(cwd: str) -> str:
     """Extract a short project name from the working directory."""
     parts = Path(cwd).parts
@@ -284,12 +238,19 @@ def log_event(event: dict) -> None:
         pass
 
 
+def _escape_applescript(s: str) -> str:
+    """Escape a string for safe use inside AppleScript double quotes."""
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _notify_macos(title: str, message: str, sound: str = "") -> None:
     """Send a macOS notification. Fails silently on non-macOS or errors."""
     if platform.system() != "Darwin":
         return
     try:
-        script = f'display notification "{message}" with title "{title}"'
+        safe_title = _escape_applescript(title)
+        safe_message = _escape_applescript(message)
+        script = f'display notification "{safe_message}" with title "{safe_title}"'
         subprocess.Popen(
             ["osascript", "-e", script],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
