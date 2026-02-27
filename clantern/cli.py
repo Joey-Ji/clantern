@@ -13,16 +13,24 @@ Usage:
 import argparse
 import json
 import os
-import select
 import signal as signal_mod
 import subprocess
 import sys
-import termios
 import threading
 import time
-import tty
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import select
+    import termios
+    import tty
+except ImportError:
+    print(
+        "Error: clantern requires macOS or Linux (termios/tty/select not available).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 try:
     from rich.console import Console, Group
@@ -32,10 +40,16 @@ except ImportError:
     print("Error: 'rich' is required. Install with: pipx install clantern", file=sys.stderr)
     sys.exit(1)
 
+from clantern.sessions import (
+    MONITOR_DIR,
+    SESSIONS_FILE,
+    is_pid_alive,
+    load_sessions,
+    save_sessions,
+)
+
 console = Console(force_terminal=True)
 
-MONITOR_DIR = Path.home() / ".claude" / "clantern"
-SESSIONS_FILE = MONITOR_DIR / "sessions.json"
 STALE_THRESHOLD = 300  # 5 minutes
 
 STATUS_ORDER = {"waiting": 0, "active": 1, "stale": 2, "completed": 3, "ended": 4}
@@ -65,41 +79,6 @@ TERMINAL_NAMES = {
 
 
 # --- Data ---
-
-
-def load_sessions() -> dict:
-    if not SESSIONS_FILE.exists():
-        return {}
-    try:
-        return json.loads(SESSIONS_FILE.read_text())
-    except (json.JSONDecodeError, OSError):
-        return {}
-
-
-def save_sessions(sessions: dict) -> None:
-    import fcntl
-    import tempfile
-
-    MONITOR_DIR.mkdir(parents=True, exist_ok=True)
-    lock_file = MONITOR_DIR / ".sessions.lock"
-    lock_fd = open(lock_file, "w")
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        fd, tmp_path = tempfile.mkstemp(dir=MONITOR_DIR, suffix=".tmp")
-        with os.fdopen(fd, "w") as f:
-            json.dump(sessions, f, indent=2)
-        os.replace(tmp_path, SESSIONS_FILE)
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        lock_fd.close()
-
-
-def is_pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, ProcessLookupError):
-        return False
 
 
 def detect_stale(session: dict) -> bool:
@@ -135,11 +114,13 @@ def group_by_terminal(sessions: dict) -> list[tuple[str, dict]]:
       - Within same status tier, prefer most recently updated
     The representative session gets a `_session_count` field with total sessions in that terminal.
     """
-    for s in sessions.values():
+    # Work on shallow copies to avoid mutating the original sessions dict
+    copies = {sid: dict(s) for sid, s in sessions.items()}
+    for s in copies.values():
         s["_effective_status"] = get_effective_status(s)
 
     terminals: dict[str, list[tuple[str, dict]]] = {}
-    for sid, s in sessions.items():
+    for sid, s in copies.items():
         tid = s.get("terminal_id", sid)
         cwd = s.get("cwd", "")
         group_key = f"{tid}:{cwd}"
@@ -483,7 +464,10 @@ def rename_session(session_id: str, new_title: str) -> None:
 
 
 def cleanup_sessions(sessions: dict) -> tuple[dict, int]:
-    to_remove = [sid for sid, s in sessions.items() if get_effective_status(s) == "ended"]
+    to_remove = [
+        sid for sid, s in sessions.items()
+        if get_effective_status(s) in ("ended", "stale")
+    ]
     for sid in to_remove:
         del sessions[sid]
     return sessions, len(to_remove)
@@ -735,10 +719,13 @@ def mode_live():
 
 
 def main():
+    from clantern import __version__
+
     parser = argparse.ArgumentParser(
         prog="cla",
         description="clantern \u2014 Claude Code Session Monitor",
     )
+    parser.add_argument("--version", action="version", version=f"clantern {__version__}")
     parser.add_argument("--once", action="store_true", help="Print table once and exit")
     parser.add_argument("--json", action="store_true", help="Dump raw sessions.json")
     parser.add_argument("--cleanup", action="store_true", help="Remove stale/ended sessions")
